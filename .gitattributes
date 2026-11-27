@@ -1,0 +1,10 @@
+# 行尾统一为 LF，避免 Windows 上每个提交都产生噪音
+* text=auto eol=lf
+
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+*.png binary
+*.jpg binary
+*.ico binary

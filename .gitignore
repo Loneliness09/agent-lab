@@ -1,0 +1,22 @@
+# 依赖与构建产物
+node_modules/
+dist/
+.types/
+
+# 验证/调试产物
+.verify/
+.verify-boot/
+*.log
+
+# 本地环境
+.env
+.env.local
+*.local.json
+
+# 编辑器与系统
+.history/
+Thumbs.db
+.DS_Store
+desktop.ini
+__pycache__/
+*.pyc
