@@ -439,6 +439,92 @@ describe('不变量 9 —— args ↔ arguments 往返', () => {
 })
 
 // ═══════════════════════════════════════════════════════════════════════════
+// 请求组装 —— 这条是为一个真实 400 加的回归测试
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('请求组装 —— 不能把未完成的草稿发给模型', () => {
+  test('第一次请求里不能出现任何 assistant 消息', async () => {
+    // 背景：step.start 一到，投影器就插入一条空的 assistant 消息占位
+    // （为了让后面的 tool 消息能排在它后面）。如果构造请求时直接用 snapshot()，
+    // 就会把这条空消息发出去：
+    //
+    //   { role: 'assistant', content: '' }
+    //
+    // 思考模式下每条 assistant 消息都必须带 reasoning_content，
+    // 这条空的既没正文也没 reasoning_content → API 返回 400：
+    //   "The `reasoning_content` in the thinking mode must be passed back to the API."
+    //
+    // 这个报错极具误导性：听起来像"历史里漏传了思考内容"，
+    // 实际上第一次请求根本没有历史。
+    const { session, llm } = makeSession(
+      [
+        { thinking: '先读文件', toolCalls: [{ name: 'echo', args: { text: 'a' } }] },
+        { content: '好了' },
+      ],
+      { tools: [echoTool()] },
+    )
+
+    await collect(session.send('读一下'))
+
+    const first = llm.requests[0]
+    assert.ok(first !== undefined)
+    const assistants = first.messages.filter((message) => message.role === 'assistant')
+    assert.equal(
+      assistants.length,
+      0,
+      `第一次请求不该有 assistant 消息，实际收到：${JSON.stringify(assistants)}`,
+    )
+  })
+
+  test('第二次请求里只包含上一步那条（已完成的）assistant', async () => {
+    const { session, llm } = makeSession(
+      [
+        { thinking: '先读文件', toolCalls: [{ name: 'echo', args: { text: 'a' } }] },
+        { content: '好了' },
+      ],
+      { tools: [echoTool()] },
+    )
+
+    await collect(session.send('读一下'))
+
+    const second = llm.requests[1]
+    assert.ok(second !== undefined)
+    const assistants = second.messages.filter((message) => message.role === 'assistant')
+
+    assert.equal(assistants.length, 1, '第二次请求里应当只有上一步那一条')
+    assert.equal(assistants[0]?.reasoning_content, '先读文件')
+    assert.ok(
+      (assistants[0]?.tool_calls?.length ?? 0) > 0,
+      '这条 assistant 应当带着它请求的工具调用',
+    )
+  })
+
+  test('请求里不含空内容的 assistant 消息（任意一步）', async () => {
+    const { session, llm } = makeSession(
+      [
+        { toolCalls: [{ name: 'echo', args: { text: 'a' } }] },
+        { content: '好了' },
+      ],
+      { tools: [echoTool()] },
+    )
+
+    await collect(session.send('读一下'))
+
+    for (const [index, request] of llm.requests.entries()) {
+      for (const message of request.messages) {
+        if (message.role !== 'assistant') continue
+        const hasContent = message.content.length > 0
+        const hasTools = (message.tool_calls?.length ?? 0) > 0
+        assert.ok(
+          hasContent || hasTools,
+          `第 ${index + 1} 次请求里有一条 assistant 既没正文也没工具调用：${JSON.stringify(message)}`,
+        )
+      }
+    }
+  })
+})
+
+// ═══════════════════════════════════════════════════════════════════════════
 // 投影确定性
 // ═══════════════════════════════════════════════════════════════════════════
 

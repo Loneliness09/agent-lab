@@ -170,6 +170,14 @@ export class DeepSeekClient implements LlmClient {
 
     let response: Response
     try {
+      // 调试开关：把实际发出去的请求体打到 stderr。
+      // 400 这类错误光看"哪一步失败"不够，必须看"到底发了什么"。
+      // 用法：$env:AGENT_DEBUG_BODY='1'; npm run cli -- "..."
+      if (process.env['AGENT_DEBUG_BODY'] === '1') {
+        console.error('[DEBUG] 请求体：')
+        console.error(JSON.stringify(body, null, 2))
+      }
+
       response = await (this.config.fetchImpl ?? fetch)(url, {
         method: 'POST',
         headers: {

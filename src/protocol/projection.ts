@@ -75,6 +75,39 @@ export class Projector {
   }
 
   /**
+   * 构造模型请求时要用的历史 —— **去掉当前正在构建的那条草稿**。
+   *
+   * 为什么需要单独一个方法（这是个真踩过的坑）：
+   *
+   *   `step.start` 一到，投影器就立刻插入一条空的 assistant 消息占位
+   *   （为了让后面 tool 结果能排在它后面，见 apply 里的说明）。
+   *   但那条消息此刻是**空的** —— 它的正文和工具调用还没产生。
+   *
+   *   如果直接拿 `snapshot()` 去构造请求，就会把这条空消息发给 API：
+   *
+   *     { role: 'assistant', content: '' }
+   *
+   *   而思考模式下，每条 assistant 消息都必须带 reasoning_content，
+   *   这条空消息既没有正文也没有 reasoning_content → API 直接 400：
+   *
+   *     The `reasoning_content` in the thinking mode must be passed back to the API.
+   *
+   * 所以请求用的历史必须是「**已经完成的历史 + 本次用户输入**」，
+   * 不含正在写的那一条。
+   */
+  historyForRequest(): Message[] {
+    const draftId = this.currentStepMessageId
+    const result: Message[] = []
+    for (const message of this.list) {
+      // 只排除"当前 step 的草稿"。上一步的 assistant 消息在 step.end 时
+      // 已经冻结、currentStepMessageId 也已清空，所以会正常包含进来。
+      if (draftId !== null && message.id === draftId) continue
+      result.push(structuredClone(message))
+    }
+    return result
+  }
+
+  /**
    * 吃进一条事件，更新投影。
    *
    * ⚠️ 这里只处理 SessionEvent。StreamFrame（各种 delta）**不参与投影** ——

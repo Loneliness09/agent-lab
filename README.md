@@ -38,7 +38,7 @@ npm run check                    # 类型检查 + 59 条测试
 | [`docs/00-industry-research.md`](docs/00-industry-research.md) | 2026 年 agent 实现方式调研，以及它如何修正了原计划 |
 | [`docs/01-protocol.md`](docs/01-protocol.md) | **协议契约**：三层数据模型、事件全表、15 条不变量 |
 | [`docs/01-protocol-review.md`](docs/01-protocol-review.md) | 另一个会话对协议 v1 的评审（6 条 P0 + 9 条 P1） |
-| [`docs/02-stage1-dev-guide.md`](docs/02-stage1-dev-guide.md) | **开发文档**：面向基础较弱的读者，讲清每个文件在干什么、以及三个真实踩坑 |
+| [`docs/02-stage1-dev-guide.md`](docs/02-stage1-dev-guide.md) | **开发文档**：面向基础较弱的读者，讲清每个文件在干什么、以及四个真实踩坑 |
 
 下一步是阶段 2：流式输出。只改三处（`llm.ts` 解析 SSE、`loop.ts` 发 delta、
 `cli.ts` 同行刷新），因为协议里 `StreamFrame` 这一层已经预留好了。

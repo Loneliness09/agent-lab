@@ -360,7 +360,7 @@ private record(payload, ids): SessionEvent {
 
 ---
 
-## 6. 三个真实踩坑记录
+## 6. 四个真实踩坑记录
 
 ### 6.1 `reasoning_content` 不回传 → API 400
 
@@ -415,6 +415,59 @@ const parsed = parseArguments(call.function.arguments)
 **顺带一提**：这个 bug 是**测试先发现的** —— 而且是我第一版测试数据太小、
 根本没触发截断，修大之后才暴露出来。这就是为什么测试要"跑得出边界"。
 
+### 6.4 把「还没写完的草稿」发给了模型 → 400（最隐蔽的一个）
+
+**现象**：配好 key 后第一次跑 CLI 就 400，报
+
+```
+The `reasoning_content` in the thinking mode must be passed back to the API.
+```
+
+**这个报错极具误导性。** 它听起来像"历史里的思考内容漏传了"，
+但界面上显示 `输入 0 / 输出 0 tokens`、没有任何工具调用 —— 说明是**第一次**请求就挂了，
+而第一次请求根本没有 assistant 历史，哪来的 reasoning_content 可漏？
+
+**真正的根因**：把实际发出的请求体打出来一看：
+
+```json
+"messages": [
+  { "role": "system",    "content": "你是一个帮助用户阅读和理解代码的助手。..." },
+  { "role": "user",      "content": "读一下 src/loop.ts 前 60 行" },
+  { "role": "assistant", "content": "" }        ← 问题在这
+]
+```
+
+那条**空的 assistant 消息**是哪来的？
+
+因为 `step.start` 事件一到，投影器就**立刻**插入一条 assistant 消息占位 ——
+这是必要的，否则后面工具结果会排到它前面，历史顺序就反了（见 §5.3）。
+
+然后 `runTurn` 里紧接着用 `projector.snapshot()` 构造请求，
+就把这条**还没填内容的草稿**一起发出去了。
+
+而思考模式下，每条 assistant 消息都必须带 `reasoning_content`。
+这条空的既没正文也没 `reasoning_content` → 400。
+
+**修法**：构造请求时用 `projector.historyForRequest()`，它会把「当前正在构建的那条草稿」排除掉。
+
+```ts
+// ❌ 错的：把草稿也发出去
+const history = toWireMessageList(this.projector.snapshot())
+
+// ✅ 对的：请求历史 = 已完成的历史 + 本次用户输入
+const history = toWireMessageList(this.projector.historyForRequest())
+```
+
+**这个坑的教训值得记住**：
+
+> **"已发生的事"和"正在发生的事"是两种状态。**
+> 投影器为了 UI 顺序，必须提前为正在发生的事占位；
+> 但构造请求时只能看已经发生完的事。
+
+顺带一提，API 的报错信息在这件事上**几乎帮不上忙** ——
+它说的是"reasoning_content 没传"，实际问题是"你传了一条不该存在的消息"。
+所以调试时**必须把实际请求体打出来**（`AGENT_DEBUG_BODY=1`），不要相信报错的字面意思。
+
 ---
 
 ## 7. 怎么调试
@@ -438,12 +491,35 @@ for await (const output of session.send('问题')) {
 console.log(JSON.stringify(events, null, 2))
 ```
 
-### 7.3 加探针
+### 7.3 看实际发出的请求体
+
+400 这类错误光看"哪一步失败"不够，必须看"到底发了什么"：
+
+```powershell
+$env:AGENT_DEBUG_BODY='1'
+npm run cli -- "你的问题"
+```
+
+它会把完整的请求 JSON 打到 stderr。**调试 API 问题时，这比读报错信息有用得多** ——
+报错说的是"哪条规则被违反"，请求体才能告诉你"为什么违反"。
+
+### 7.4 隔离变量：`scripts/diagnose.ts`
+
+当 400 的错误信息很笼统时，用诊断脚本逐个变量试：
+
+```powershell
+node --experimental-strip-types scripts/diagnose.ts
+```
+
+它发一组最小请求（只改一个变量），打印每一条的状态码和服务端原话。
+哪一条挂，触发点就是它。
+
+### 7.5 加探针
 
 想看某个函数收到的实际参数？在它开头加一行 `console.error(...)` 就行。
 不要用 `console.log` —— `console.error` 走 stderr，不会和正常输出混在一起。
 
-### 7.4 用假模型复现
+### 7.6 用假模型复现
 
 真 API 花钱又不确定。想复现某个行为，用 `ScriptedLlm`：
 

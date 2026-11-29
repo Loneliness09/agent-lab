@@ -186,11 +186,21 @@ export class AgentSession {
       //
       // 历史来自投影（不是另存一份），系统提示词在请求时才插到最前面。
       //
+      // ⚠️ 必须用 `historyForRequest()` 而不是 `snapshot()`。
+      //
+      //   因为上一条语句已经发出了 `step.start`，投影器此刻已经插入了一条
+      //   **空的** assistant 消息占位。用 snapshot() 会把这条空消息发给 API，
+      //   而思考模式下 assistant 消息必须带 reasoning_content → 400：
+      //     "The `reasoning_content` in the thinking mode must be passed back to the API."
+      //
+      //   这个错误信息很有误导性：它听起来像"历史里的思考内容漏传了"，
+      //   实际上第一次请求就挂了，而第一次请求根本没有 assistant 历史。
+      //
       // 为什么系统提示词不进投影：
       //   它是"装配期材料"，不是"发生过的事"。阶段 5 做上下文工程时，
       //   系统提示词的分段组装会和历史投影分开处理 —— 现在就把它们分开，
       //   以后不用改结构。
-      const history = toWireMessageList(this.projector.snapshot())
+      const history = toWireMessageList(this.projector.historyForRequest())
       const wireMessages = [
         { role: 'system' as const, content: this.systemPrompt },
         ...history,
