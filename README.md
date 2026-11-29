@@ -1,8 +1,5 @@
 # agent-lab —— 从零搭一个自己的 agent 前端
 
-**独立项目。** 和同一个工作区里的 `dsh-starter`（TypeScript + Cordis + DSH 插件入门）
-没有代码依赖关系，只是共用一份参考源码。
-
 ## 目标
 
 从零实现一个能用的 agent：Node 后端（agent loop + 工具执行 + 会话日志）
