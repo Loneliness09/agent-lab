@@ -13,20 +13,35 @@
 
 ## 当前状态
 
-**设计阶段，还没有实现代码。** 已完成：
+**阶段 1 完成：一个能跑的最小 agent。** 约 4700 行 TypeScript，零运行时依赖
+（TypeScript 只用于类型检查）。
 
-- [`docs/00-industry-research.md`](docs/00-industry-research.md) ——
-  2026 年 agent 实现方式调研（上下文工程三原语、grep vs 向量检索的实证、
-  DeepSeek API 现状、对标 DSH 实现、修正后的六阶段计划）
-- [`docs/01-protocol.md`](docs/01-protocol.md) —— **阶段 0 的协议定义**：
-  Message 与 Event 两套数据模型、事件类型全表、一次 turn 的完整时序、
-  状态机、HTTP 接口、SSE 断线续传、11 条可测的不变量
-- [`docs/01-protocol-review.md`](docs/01-protocol-review.md) ——
-  **协议评审**：6 条必须先修的硬问题（thinking 回传、step 边界、`seq` 域、
-  事件真相、取消终态、坏 JSON 回放）、9 条规格补齐、3 个待拍板决定
+```powershell
+cd agent-lab
+Copy-Item .env.example .env      # 然后填 DEEPSEEK_API_KEY
+npm install                      # 只装 TypeScript
 
-下一步：先确认评审里的 3 个决定、改完 6 条 P0，再进入阶段 1：
-最小循环 + 1 个工具 + CLI（**先不碰前端**）。
+npm run cli -- "读一下 src/loop.ts 前 60 行，说明它在干什么"
+npm run check                    # 类型检查 + 59 条测试
+```
+
+已经能做的：
+
+- **agent 循环**：多轮对话、工具调用、结果回填、步数上限、取消、错误兜底
+- **一个工具** `readFile`：路径围栏、参数校验、行号翻页、字节截断、二进制拒绝
+- **完整事件流**：可重放（投影确定性有测试保证），为断线续传打底
+
+文档：
+
+| 文档 | 内容 |
+|---|---|
+| [`docs/00-industry-research.md`](docs/00-industry-research.md) | 2026 年 agent 实现方式调研，以及它如何修正了原计划 |
+| [`docs/01-protocol.md`](docs/01-protocol.md) | **协议契约**：三层数据模型、事件全表、15 条不变量 |
+| [`docs/01-protocol-review.md`](docs/01-protocol-review.md) | 另一个会话对协议 v1 的评审（6 条 P0 + 9 条 P1） |
+| [`docs/02-stage1-dev-guide.md`](docs/02-stage1-dev-guide.md) | **开发文档**：面向基础较弱的读者，讲清每个文件在干什么、以及三个真实踩坑 |
+
+下一步是阶段 2：流式输出。只改三处（`llm.ts` 解析 SSE、`loop.ts` 发 delta、
+`cli.ts` 同行刷新），因为协议里 `StreamFrame` 这一层已经预留好了。
 
 ## 参考源码
 

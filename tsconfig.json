@@ -1,0 +1,52 @@
+{
+  // ───────────────────────────────────────────────────────────────────────────
+  // 这份配置只为「类型检查」服务，不产出任何 JS。
+  //
+  // 运行时用的是 Node 自带的类型擦除（`node --experimental-strip-types`）：
+  // 它把 `.ts` 里的类型注解直接抠掉然后执行，不做类型检查、也不做语法转换。
+  //
+  // 所以这个项目里有一条硬规则：
+  //
+  //   ❌ 不能用需要「生成代码」的 TS 语法 —— enum / namespace / 参数属性
+  //   ✅ 只能用「加了类型注解的 JS」
+  //
+  // `erasableSyntaxOnly` 就是编译器层面把这条规则钉死的开关。
+  // ───────────────────────────────────────────────────────────────────────────
+
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+
+    // ESM + Node 的模块解析规则
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+
+    // 因为我们 import 时写的是 `./x.ts`（Node 要求带真实扩展名），
+    // 所以必须允许导入 .ts；配合 noEmit 才不会产出文件。
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+
+    // ── 严格性 ────────────────────────────────────────────────────────────
+    "strict": true,
+    // 数组下标访问也当成可能 undefined —— 学习期最值得开的一项
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+
+    // ── 与「类型擦除」绑定的两项 ──────────────────────────────────────────
+    // 1) 禁止需要生成代码的语法（enum/namespace/参数属性）
+    "erasableSyntaxOnly": true,
+    // 2) 纯类型导入必须写 `import type`。
+    //    这不是风格问题：擦除器会把普通 import 保留下来，
+    //    如果导入的其实是个类型，运行时会报「没有这个导出」。
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+
+    "types": ["node"]
+  },
+
+  "include": ["src/**/*.ts", "test/**/*.ts"]
+}

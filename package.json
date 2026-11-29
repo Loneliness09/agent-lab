@@ -1,0 +1,22 @@
+{
+  "name": "agent-lab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "从零实现一个 agent：源码学习搭档。阶段 1 —— 最小循环 + 一个工具 + CLI。",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.6"
+  },
+  "scripts": {
+    "cli": "node --experimental-strip-types src/cli.ts",
+    "test": "node --experimental-strip-types --test --experimental-test-isolation=none test/loop.test.ts test/read-file.test.ts test/api.test.ts",
+    "test:api": "node --experimental-strip-types --test --experimental-test-isolation=none test/api.test.ts",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm run test"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^5.9.3"
+  }
+}
