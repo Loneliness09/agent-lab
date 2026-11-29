@@ -37,6 +37,18 @@ npm run check                    # 类型检查 + 59 条测试
 | [`docs/01-protocol-review.md`](docs/01-protocol-review.md) | 另一个会话对协议 v1 的评审（6 条 P0 + 9 条 P1） |
 | [`docs/02-stage1-dev-guide.md`](docs/02-stage1-dev-guide.md) | **开发文档**：面向基础较弱的读者，讲清每个文件在干什么、以及四个真实踩坑 |
 
+每个代码目录下还有一份 `README.md`，记录**这个目录的设计决策和演化历程**
+（为什么长成这样、改过什么、踩过什么坑、还没做什么）：
+
+| 目录 | 记了什么 |
+|---|---|
+| [`src/`](src/README.md) | 四层结构、三个贯穿全局的决定、演化时间线 |
+| [`src/protocol/`](src/protocol/README.md) | 为什么数据分三层、`seq` 的域之争、投影的边界 |
+| [`src/store/`](src/store/README.md) | 为什么先定接口、不可变日志、阶段 4 怎么换实现 |
+| [`src/tools/`](src/tools/README.md) | 手工校验、路径围栏、strict schema 取舍 |
+| [`test/`](test/README.md) | 假模型 vs 真 API、不变量对照、运行方式的坑 |
+| [`scripts/`](scripts/README.md) | 诊断脚本的由来与排查流程 |
+
 下一步是阶段 2：流式输出。只改三处（`llm.ts` 解析 SSE、`loop.ts` 发 delta、
 `cli.ts` 同行刷新），因为协议里 `StreamFrame` 这一层已经预留好了。
 
