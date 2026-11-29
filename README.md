@@ -21,17 +21,18 @@
 
 ## 参考源码
 
-本项目要检索的源码在**上一级目录**（不进本仓库，184 MB，可再生）：
+本项目要检索的源码在**工作区根目录**（不进任何仓库，184 MB，可再生）。
+路径相对本文件（`agent-lab/README.md`）：
 
 ```
 ../reference/deepseek-harness/   GitHub 克隆：真 TS 源码 + 4207 篇设计文档
 ../reference/dsh-packages/       本机 app.asar 解出：编译后 JS
 ```
 
-准备它们：
+准备它们（复用项目一的脚本，它就是为这件事写的）：
 
 ```powershell
-cd ../dsh-starter
+cd ../dsh-cordis-starter/dsh-starter
 npm run fetch-source
 # GitHub 直连不通时加代理：
 # node scripts/fetch-source.mjs --proxy http://127.0.0.1:7897
