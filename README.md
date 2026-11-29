@@ -13,11 +13,16 @@
 
 ## 当前状态
 
-**还在设计阶段，没有代码。** 已完成：
+**设计阶段，还没有实现代码。** 已完成：
 
 - [`docs/00-industry-research.md`](docs/00-industry-research.md) ——
   2026 年 agent 实现方式调研（上下文工程三原语、grep vs 向量检索的实证、
   DeepSeek API 现状、对标 DSH 实现、修正后的六阶段计划）
+- [`docs/01-protocol.md`](docs/01-protocol.md) —— **阶段 0 的协议定义**：
+  Message 与 Event 两套数据模型、事件类型全表、一次 turn 的完整时序、
+  状态机、HTTP 接口、SSE 断线续传、11 条可测的不变量
+
+下一步是阶段 1：最小循环 + 1 个工具 + CLI（**先不碰前端**）。
 
 ## 参考源码
 
