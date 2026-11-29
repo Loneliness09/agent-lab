@@ -21,8 +21,12 @@
 - [`docs/01-protocol.md`](docs/01-protocol.md) —— **阶段 0 的协议定义**：
   Message 与 Event 两套数据模型、事件类型全表、一次 turn 的完整时序、
   状态机、HTTP 接口、SSE 断线续传、11 条可测的不变量
+- [`docs/01-protocol-review.md`](docs/01-protocol-review.md) ——
+  **协议评审**：6 条必须先修的硬问题（thinking 回传、step 边界、`seq` 域、
+  事件真相、取消终态、坏 JSON 回放）、9 条规格补齐、3 个待拍板决定
 
-下一步是阶段 1：最小循环 + 1 个工具 + CLI（**先不碰前端**）。
+下一步：先确认评审里的 3 个决定、改完 6 条 P0，再进入阶段 1：
+最小循环 + 1 个工具 + CLI（**先不碰前端**）。
 
 ## 参考源码
 
