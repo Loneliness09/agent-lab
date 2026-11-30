@@ -309,18 +309,34 @@ describe('不变量 7 —— 参数只在 tool.call.ready 出现，绝不在中�
     assert.deepEqual(ready[0]?.args, { text: '完整参数' })
   })
 
-  test('阶段 1 的事件流里没有任何 args.delta 帧', async () => {
+  test('args.delta 只带原始字符串碎片，拼接后才等于完整参数', async () => {
+    // 阶段 1 里这条断言是"没有任何 delta 帧"（非流式）。
+    // 阶段 2 加了流式之后，正确的断言变成：**有**碎片，但每个碎片都不是半解析的对象，
+    // 拼起来才等于完整参数。这正是协议 §3.4 那条硬约定。
     const { session } = makeSession(
       [
-        { toolCalls: [{ name: 'echo', args: { text: 'a' } }] },
+        { toolCalls: [{ name: 'echo', args: { text: '完整参数' } }] },
         { content: '好' },
       ],
       { tools: [echoTool()] },
     )
     const outputs = await collect(session.send('问'))
 
-    const deltas = outputs.filter((output) => output.type === 'args.delta')
-    assert.equal(deltas.length, 0, '阶段 1 是非流式的，不应产生增量帧')
+    const deltas = outputs.filter(
+      (output): output is Extract<AgentOutput, { type: 'args.delta' }> =>
+        output.type === 'args.delta',
+    )
+    assert.ok(deltas.length > 1, `应当收到多个参数碎片，实际 ${deltas.length} 个`)
+
+    // 每个碎片都必须是字符串（不是对象），且不能带 seq
+    for (const delta of deltas) {
+      assert.equal(typeof delta.delta, 'string')
+      assert.equal('seq' in delta, false, '帧不该占 seq')
+    }
+
+    // 拼起来才是合法 JSON
+    const joined = deltas.map((delta) => delta.delta).join('')
+    assert.deepEqual(JSON.parse(joined) as unknown, { text: '完整参数' })
   })
 })
 
@@ -521,6 +537,106 @@ describe('请求组装 —— 不能把未完成的草稿发给模型', () => {
         )
       }
     }
+  })
+})
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 阶段 2：流式（不变量 10）
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('不变量 10 —— text.delta 按序拼接 == text.done.text', () => {
+  test('正文增量拼起来等于收口文本', async () => {
+    const content = '这是一段会被切成很多碎片的正文，中文和 English 混排，还有标点。'
+    const { session } = makeSession([{ content }])
+    const outputs = await collect(session.send('说点什么'))
+
+    const deltas = outputs.filter(
+      (output): output is Extract<AgentOutput, { type: 'text.delta' }> =>
+        output.type === 'text.delta',
+    )
+    const done = pick(eventsOf(outputs), 'text.done')[0]
+
+    assert.ok(deltas.length > 1, `应当被切成多个碎片，实际 ${deltas.length} 个`)
+    assert.ok(done !== undefined)
+
+    assert.equal(
+      deltas.map((delta) => delta.delta).join(''),
+      done.text,
+      '增量拼接必须与收口文本完全一致',
+    )
+  })
+
+  test('思考增量拼起来等于 thinking.done.text', async () => {
+    const thinking = '我先想想这个问题，然后再回答。'
+    const { session } = makeSession([{ thinking, content: '好' }])
+    const outputs = await collect(session.send('问'))
+
+    const deltas = outputs.filter(
+      (output): output is Extract<AgentOutput, { type: 'thinking.delta' }> =>
+        output.type === 'thinking.delta',
+    )
+    const done = pick(eventsOf(outputs), 'thinking.done')[0]
+
+    assert.ok(deltas.length > 1)
+    assert.equal(deltas.map((delta) => delta.delta).join(''), done?.text)
+  })
+
+  test('帧不占 seq —— 加了流式之后 seq 依然稠密', async () => {
+    // 这条是三层数据模型的核心收益：
+    // delta 再多也不影响 seq 的连续性，断线续传的语义不变。
+    const { session } = makeSession([{ thinking: '想', content: '一段比较长的正文用来产生很多碎片' }])
+    const outputs = await collect(session.send('问'))
+
+    const frames = outputs.filter((output) => !('seq' in output))
+    assert.ok(frames.length > 1, '应当有多个帧')
+
+    const events = eventsOf(outputs)
+    assert.deepEqual(
+      events.map((event) => event.seq),
+      Array.from({ length: events.length }, (_, i) => i + 1),
+      '帧不占号，所以事件的 seq 仍然是从 1 开始的连续整数',
+    )
+  })
+
+  test('空思考内容不产生 thinking.done（首帧常带空串）', async () => {
+    // 真实 API 的第一帧长这样：delta: { role:'assistant', content:null, reasoning_content:'' }
+    // 空串没有任何信息量，不该变成一条 thinking.done 事件。
+    const { session } = makeSession([{ content: '直接回答' }])
+    const events = eventsOf(await collect(session.send('问')))
+
+    assert.equal(pick(events, 'thinking.done').length, 0)
+    assert.equal(pick(events, 'text.done').length, 1)
+  })
+})
+
+describe('流式的优雅降级 —— 客户端没有 stream 方法时退回非流式', () => {
+  test('只有 complete() 的客户端仍然能跑，且不产生任何帧', async () => {
+    const { AgentSession } = await import('../src/loop.ts')
+    const { userMessage } = await import('../src/protocol/messages.ts')
+
+    const session = new AgentSession({
+      llm: {
+        id: 'no-stream',
+        async complete() {
+          // 模拟一个只会非流式的客户端
+          void userMessage
+          return {
+            message: { role: 'assistant' as const, content: '我只会一次性回答' },
+            usage: { inputTokens: 10, outputTokens: 5 },
+            finishReason: 'stop' as const,
+          }
+        },
+      },
+      tools: [],
+      config: testConfig(),
+    })
+
+    const outputs = await collect(session.send('问'))
+    const frames = outputs.filter((output) => !('seq' in output))
+    assert.equal(frames.length, 0, '非流式回退不该产生任何帧')
+
+    const done = pick(eventsOf(outputs), 'text.done')[0]
+    assert.equal(done?.text, '我只会一次性回答')
   })
 })
 

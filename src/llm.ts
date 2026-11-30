@@ -65,11 +65,44 @@ export interface LlmResponse {
   finishReason: FinishReason
 }
 
+/**
+ * 流式响应的一项。
+ *
+ * 最后一项一定是 `done`，里面装着拼装完整的消息。
+ * 用这个形状（而不是"返回一个 AsyncIterable 再单独拿结果"）的原因：
+ * `for await` 拿不到生成器的 return 值，而 `done` 作为最后一项
+ * 既能被同一个循环消费，又不需要手动调 `.next()`。
+ */
+export type LlmStreamItem =
+  /** 正文增量 */
+  | { type: 'text'; delta: string }
+  /** 思考增量 */
+  | { type: 'reasoning'; delta: string }
+  /**
+   * 工具参数增量。
+   *
+   * ⚠️ `delta` 是**原始 JSON 字符串碎片**，不是半解析的对象。
+   *    `index` 是唯一的分组键 —— 同一个 `index` 属于同一次调用。
+   *    `callId` / `name` 只在首帧有值，这里已经帮下游补齐了。
+   */
+  | { type: 'tool_args'; index: number; callId: string; name: string; delta: string }
+  /** 流结束，附带拼装完整的消息、usage 与停止原因 */
+  | { type: 'done'; message: WireMessage; usage: Usage; finishReason: FinishReason }
+
 /** 模型客户端。 */
 export interface LlmClient {
   /** 便于日志/调试的标识 */
   readonly id: string
+  /** 非流式：一次要回完整结果 */
   complete(request: LlmRequest): Promise<LlmResponse>
+  /**
+   * 流式：边收边吐增量，最后给一个 `done`。
+   *
+   * **这个方法可选。** 没有它的客户端（比如早期测试用的假模型）
+   * 会让循环退回非流式路径 —— 只发 `text.done`，不发 delta。
+   * 这样"流式"就成了一个可以逐层加上的能力，而不是必须一步到位。
+   */
+  stream?(request: LlmRequest): AsyncIterable<LlmStreamItem>
 }
 
 /**
@@ -138,35 +171,13 @@ export class DeepSeekClient implements LlmClient {
 
   async complete(request: LlmRequest): Promise<LlmResponse> {
     const url = `${this.config.baseUrl.replace(/\/+$/, '')}/chat/completions`
-
-    // ── 请求体 ───────────────────────────────────────────────────────────
-    //
-    // `thinking` 和 `reasoning_effort` 是 DeepSeek 的扩展字段。
-    // 用官方 Python SDK 时它们要通过 `extra_body` 传进去，本质就是
-    // 直接放在请求体顶层 —— 我们手写 HTTP，所以直接放。
-    const body: Record<string, unknown> = {
-      model: request.model,
-      messages: request.messages,
-      // 因为工具可能为空（比如阶段 1 的某些测试），空数组有些端点会报错，
-      // 所以只有非空时才带这个字段。
-      ...(request.tools.length > 0
-        ? { tools: request.tools, tool_choice: 'auto' as const }
-        : {}),
-      stream: false,
-      // 显式关闭/开启，不依赖服务端默认值
-      thinking: { type: request.thinking.enabled ? 'enabled' : 'disabled' },
-      ...(request.thinking.enabled && request.thinking.effort !== undefined
-        ? { reasoning_effort: request.thinking.effort }
-        : {}),
-    }
+    const body = this.buildBody(request, false)
 
     // ── 超时与取消 ───────────────────────────────────────────────────────
     //
     // 两个信号要能同时生效：外部取消（用户按 Ctrl+C）和内部超时。
     // AbortSignal.any 是 Node 20+ 的 API，正好用得上。
-    const signals: AbortSignal[] = [AbortSignal.timeout(this.config.requestTimeoutMs)]
-    if (request.signal !== undefined) signals.push(request.signal)
-    const signal = AbortSignal.any(signals)
+    const signal = this.makeSignal(request)
 
     let response: Response
     try {
@@ -274,6 +285,329 @@ export class DeepSeekClient implements LlmClient {
       finishReason: mapFinishReason(choice.finish_reason),
     }
   }
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // 流式
+  // ═════════════════════════════════════════════════════════════════════════
+
+  /**
+   * 流式请求：边收边吐增量，最后给一个 `done`。
+   *
+   * ── 这里要处理的脏活 ─────────────────────────────────────────────────────
+   *
+   * 【1】SSE 的切帧
+   *   一个 HTTP chunk 可能包含**半帧**或者**多帧**。必须自己缓冲、按空行切。
+   *   这是 SSE 解析最容易写错的地方。
+   *
+   * 【2】工具参数的碎片
+   *   真实帧长这样（用 scripts/probe-stream.ts 实测）：
+   *
+   *     第 1 帧  delta.tool_calls[0] = { index:0, id:'call_xx', function:{name:'readFile', arguments:''} }
+   *     第 2 帧  delta.tool_calls[0] = { index:0, function:{arguments:'{"'} }
+   *     第 3 帧  delta.tool_calls[0] = { index:0, function:{arguments:'path'} }
+   *     ...
+   *
+   *   `id` 和 `name` **只在第一帧出现一次**，后面全靠 `index` 分组。
+   *   所以必须按 index 累积，并且把 id/name 记住传给后续碎片。
+   *
+   * 【3】usage 在流式里要单独要
+   *   加 `stream_options: { include_usage: true }` 才会有，实现在 buildBody 里。
+   *
+   * 【4】`content: null` 和 `reasoning_content: ''`
+   *   首帧的两个字段都是"有值但为空"的形态，不能当成有内容。
+   */
+  async *stream(request: LlmRequest): AsyncIterable<LlmStreamItem> {
+    const url = `${this.config.baseUrl.replace(/\/+$/, '')}/chat/completions`
+    const body = this.buildBody(request, true)
+    const signal = this.makeSignal(request)
+
+    if (process.env['AGENT_DEBUG_BODY'] === '1') {
+      console.error('[DEBUG] 流式请求体：')
+      console.error(JSON.stringify(body, null, 2))
+    }
+
+    let response: Response
+    try {
+      response = await (this.config.fetchImpl ?? fetch)(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.config.apiKey}`,
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify(body),
+        signal,
+      })
+    } catch (error) {
+      throw toTransportError(error, request, this.config.requestTimeoutMs)
+    }
+
+    if (!response.ok) {
+      const errorBody = await safeJson<DeepSeekResponse>(response)
+      const detail = errorBody?.error?.message ?? (await safeText(response))
+      throw new LlmError(mapHttpError(response.status, detail))
+    }
+
+    if (response.body === null) {
+      throw new LlmError({ code: 'model.format', message: '响应没有 body', retryable: true })
+    }
+
+    // ── 累积器 ───────────────────────────────────────────────────────────
+    let content = ''
+    let reasoning = ''
+    let finishReason: FinishReason = 'other'
+    let usage: Usage = { inputTokens: 0, outputTokens: 0 }
+    /** index → 累积中的工具调用 */
+    const calls = new Map<number, { id: string; name: string; args: string }>()
+
+    const decoder = new TextDecoder()
+    let buffer = ''
+
+    try {
+      for await (const chunk of response.body) {
+        buffer += decoder.decode(chunk as Uint8Array, { stream: true })
+
+        // 按空行切帧。注意 \n\n 和 \r\n\r\n 都要考虑 —— 不同服务端/代理不一样。
+        let boundary = findFrameBoundary(buffer)
+        while (boundary !== -1) {
+          const rawFrame = buffer.slice(0, boundary.at)
+          buffer = buffer.slice(boundary.at + boundary.length)
+          boundary = findFrameBoundary(buffer)
+
+          const data = extractDataLines(rawFrame)
+          if (data === undefined) continue // 注释帧（: ping）或空帧
+          if (data === '[DONE]') {
+            continue // 真正的结束在循环外统一处理
+          }
+
+          let json: DeepSeekStreamChunk
+          try {
+            json = JSON.parse(data) as DeepSeekStreamChunk
+          } catch {
+            // 单帧坏掉不该中断整个流 —— 跳过它
+            continue
+          }
+
+          // 流中途的错误帧
+          if (json.error !== undefined) {
+            throw new LlmError({
+              code: 'model.http',
+              message: json.error.message ?? '流式响应里出现错误帧',
+              retryable: true,
+            })
+          }
+
+          if (json.usage !== undefined && json.usage !== null) {
+            usage = toUsage(json.usage)
+          }
+
+          const choice = json.choices?.[0]
+          if (choice === undefined) continue
+
+          const delta = choice.delta
+
+          // 思考增量：空串当没有（首帧就是 reasoning_content: ''）
+          if (typeof delta?.reasoning_content === 'string' && delta.reasoning_content !== '') {
+            reasoning += delta.reasoning_content
+            yield { type: 'reasoning', delta: delta.reasoning_content }
+          }
+
+          // 正文增量：null 当没有
+          if (typeof delta?.content === 'string' && delta.content !== '') {
+            content += delta.content
+            yield { type: 'text', delta: delta.content }
+          }
+
+          // 工具调用增量
+          for (const call of delta?.tool_calls ?? []) {
+            const index = call.index ?? 0
+            let slot = calls.get(index)
+            if (slot === undefined) {
+              slot = { id: '', name: '', args: '' }
+              calls.set(index, slot)
+            }
+
+            // id / name 只在首帧有值
+            if (typeof call.id === 'string' && call.id !== '') slot.id = call.id
+            if (typeof call.function?.name === 'string' && call.function.name !== '') {
+              slot.name += call.function.name
+            }
+
+            const fragment = call.function?.arguments
+            if (typeof fragment === 'string' && fragment !== '') {
+              slot.args += fragment
+            }
+
+            // 即使 fragment 为空也要 yield 一次首帧 ——
+            // 下游靠它拿到 callId 和 name，才能把后续碎片挂到正确的调用上。
+            if (fragment !== undefined || slot.args === '') {
+              yield {
+                type: 'tool_args',
+                index,
+                // 首帧之前 id 可能还没到，兜一个稳定的占位
+                callId: slot.id === '' ? `call_${index}` : slot.id,
+                name: slot.name,
+                delta: fragment ?? '',
+              }
+            }
+          }
+
+          if (choice.finish_reason != null) {
+            finishReason = mapFinishReason(choice.finish_reason)
+          }
+        }
+      }
+    } catch (error) {
+      throw toTransportError(error, request, this.config.requestTimeoutMs)
+    }
+
+    // ── 组装最终消息 ─────────────────────────────────────────────────────
+    //
+    // 和 complete() 保持同样的语义：`reasoning_content` 只在非空时设置。
+    // 空串没有任何信息量，带上它只会让下一轮请求多一个噪音字段。
+    const message: WireMessage = { role: 'assistant', content }
+    if (reasoning !== '') message.reasoning_content = reasoning
+
+    if (calls.size > 0) {
+      message.tool_calls = [...calls.entries()]
+        // 按 index 排序：Map 的插入顺序不一定等于 index 顺序
+        .sort(([a], [b]) => a - b)
+        .map(([index, slot]) => ({
+          id: slot.id === '' ? `call_${index}` : slot.id,
+          type: 'function' as const,
+          function: { name: slot.name, arguments: slot.args },
+        }))
+    }
+
+    yield { type: 'done', message, usage, finishReason }
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // 内部
+  // ═════════════════════════════════════════════════════════════════════════
+
+  /** 组装请求体。流式与非流式共用，避免两处各写一份然后慢慢drift。 */
+  private buildBody(request: LlmRequest, stream: boolean): Record<string, unknown> {
+    return {
+      model: request.model,
+      messages: request.messages,
+      // 工具可能为空（比如无工具的会话），空数组有些端点会报错，只在非空时带
+      ...(request.tools.length > 0
+        ? { tools: request.tools, tool_choice: 'auto' as const }
+        : {}),
+      stream,
+      // 流式时显式要 usage —— 不要的话最后一帧里没有 token 统计
+      ...(stream ? { stream_options: { include_usage: true } } : {}),
+      // 显式关闭/开启，不依赖服务端默认值
+      thinking: { type: request.thinking.enabled ? 'enabled' : 'disabled' },
+      ...(request.thinking.enabled && request.thinking.effort !== undefined
+        ? { reasoning_effort: request.thinking.effort }
+        : {}),
+    }
+  }
+
+  /** 超时 + 取消合成一个 signal。 */
+  private makeSignal(request: LlmRequest): AbortSignal {
+    const signals: AbortSignal[] = [AbortSignal.timeout(this.config.requestTimeoutMs)]
+    if (request.signal !== undefined) signals.push(request.signal)
+    return AbortSignal.any(signals)
+  }
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// 流式解析的纯函数（单独拆出来，方便测）
+// ───────────────────────────────────────────────────────────────────────────
+
+/** 流式响应里一帧的形状（只写我们用到的字段）。 */
+interface DeepSeekStreamChunk {
+  choices?: Array<{
+    delta?: {
+      content?: string | null
+      reasoning_content?: string | null
+      tool_calls?: Array<{
+        index?: number
+        id?: string
+        function?: { name?: string; arguments?: string }
+      }>
+    }
+    finish_reason?: string | null
+  }>
+  usage?: DeepSeekResponse['usage'] | null
+  error?: { message?: string }
+}
+
+/**
+ * 找帧边界。
+ *
+ * SSE 规范用空行分隔帧。但不同服务端/代理可能用 `\n\n` 或 `\r\n\r\n`，
+ * 所以两种都认。
+ *
+ * @returns 边界位置与长度；找不到返回 -1
+ */
+function findFrameBoundary(buffer: string): { at: number; length: number } | -1 {
+  const lf = buffer.indexOf('\n\n')
+  const crlf = buffer.indexOf('\r\n\r\n')
+
+  if (lf === -1 && crlf === -1) return -1
+  if (lf === -1) return { at: crlf, length: 4 }
+  if (crlf === -1) return { at: lf, length: 2 }
+
+  // 两个都有：取靠前的
+  return lf < crlf ? { at: lf, length: 2 } : { at: crlf, length: 4 }
+}
+
+/**
+ * 从一帧里取出 `data:` 部分。
+ *
+ * 一帧可能有多行（`event:` / `id:` / `data:`），我们只关心 data。
+ * 没有 data 行说明是注释帧（比如心跳 `: ping`）。
+ */
+function extractDataLines(rawFrame: string): string | undefined {
+  const datas: string[] = []
+  for (const line of rawFrame.split('\n')) {
+    const trimmed = line.endsWith('\r') ? line.slice(0, -1) : line
+    if (trimmed.startsWith('data:')) {
+      datas.push(trimmed.slice(5).trim())
+    }
+  }
+  if (datas.length === 0) return undefined
+  return datas.join('')
+}
+
+/** 把响应的 usage 字段转成我们的类型。 */
+function toUsage(raw: NonNullable<DeepSeekResponse['usage']>): Usage {
+  return {
+    inputTokens: raw.prompt_tokens ?? 0,
+    outputTokens: raw.completion_tokens ?? 0,
+    ...(raw.prompt_cache_hit_tokens !== undefined
+      ? { cachedInputTokens: raw.prompt_cache_hit_tokens }
+      : {}),
+    ...(raw.completion_tokens_details?.reasoning_tokens !== undefined
+      ? { reasoningTokens: raw.completion_tokens_details.reasoning_tokens }
+      : {}),
+  }
+}
+
+/** 把 fetch/流读取期间的异常翻译成结构化错误。 */
+function toTransportError(error: unknown, request: LlmRequest, timeoutMs: number): LlmError {
+  if (error instanceof LlmError) return error
+
+  // 取消和超时要区分开：取消是用户意图，超时是故障
+  if (request.signal?.aborted === true) {
+    return new LlmError({ code: 'cancelled', message: '请求已取消', retryable: false })
+  }
+  if ((error as Error).name === 'TimeoutError') {
+    return new LlmError({
+      code: 'model.http',
+      message: `模型请求超时（${timeoutMs}ms）`,
+      retryable: true,
+    })
+  }
+  return new LlmError({
+    code: 'model.http',
+    message: `网络错误：${(error as Error).message}`,
+    retryable: true,
+  })
 }
 
 function mapFinishReason(raw: string | undefined): FinishReason {
@@ -370,10 +704,13 @@ export class ScriptedLlm implements LlmClient {
   private readonly steps: ScriptedStep[]
   private cursor = 0
   private readonly idPrefix: string
+  /** 流式时每次吐多少个字符。设小一点才能逼出"碎片"的边界情况。 */
+  private readonly chunkSize: number
 
-  constructor(steps: ScriptedStep[], idPrefix = 'call') {
+  constructor(steps: ScriptedStep[], idPrefix = 'call', chunkSize = 4) {
     this.steps = steps
     this.idPrefix = idPrefix
+    this.chunkSize = chunkSize
   }
 
   /** 还剩几步没演。测试可以据此断言"剧本刚刚好用完"。 */
@@ -424,6 +761,92 @@ export class ScriptedLlm implements LlmClient {
       usage: { inputTokens: 100, outputTokens: 20 },
       finishReason:
         step.finishReason ?? (message.tool_calls !== undefined ? 'tool_calls' : 'stop'),
+    }
+  }
+
+  /**
+   * 流式版本：把剧本里的内容切碎，按真实 API 的形态吐出来。
+   *
+   * 为什么假模型也要实现流式：不实现的话，测试就只覆盖了非流式回退路径，
+   * 而流式才是阶段 2 真正要验证的东西（不变量 10：delta 拼接 == done 文本）。
+   *
+   * 它刻意**模仿真实帧的怪癖**：
+   *   · id / name 只出现在第一帧，后面只有 index + 参数碎片
+   *   · 参数碎片是按字符切的，可能切在 JSON 的任意位置
+   */
+  async *stream(request: LlmRequest): AsyncIterable<LlmStreamItem> {
+    this.requests.push(structuredClone(request))
+
+    const step = this.steps[this.cursor]
+    this.cursor += 1
+
+    if (step === undefined) {
+      throw new Error(
+        `剧本已经用完，但循环又请求了一次（第 ${this.cursor} 次）。` +
+          `这通常说明循环没有在应该停的时候停下来。`,
+      )
+    }
+
+    if (step.throws !== undefined) {
+      throw new LlmError(step.throws)
+    }
+
+    const chunkSize = this.chunkSize
+    const chunk = (text: string): string[] => {
+      const parts: string[] = []
+      for (let i = 0; i < text.length; i += chunkSize) {
+        parts.push(text.slice(i, i + chunkSize))
+      }
+      return parts
+    }
+
+    let reasoning = ''
+    if (step.thinking !== undefined && step.thinking !== '') {
+      reasoning = step.thinking
+      for (const piece of chunk(step.thinking)) {
+        yield { type: 'reasoning', delta: piece }
+      }
+    }
+
+    let content = ''
+    if (step.content !== undefined && step.content !== '') {
+      content = step.content
+      for (const piece of chunk(step.content)) {
+        yield { type: 'text', delta: piece }
+      }
+    }
+
+    const calls: Array<{ id: string; name: string; args: string }> = []
+    for (const [index, call] of (step.toolCalls ?? []).entries()) {
+      const id = call.id ?? `${this.idPrefix}-${this.cursor}-${index}`
+      const args = call.argsRaw ?? JSON.stringify(call.args ?? {})
+      calls.push({ id, name: call.name, args })
+
+      // 第一帧：带 id 和 name，参数为空 —— 和真实 API 一致
+      yield { type: 'tool_args', index, callId: id, name: call.name, delta: '' }
+
+      // 后续帧：只有参数碎片
+      for (const piece of chunk(args)) {
+        yield { type: 'tool_args', index, callId: id, name: call.name, delta: piece }
+      }
+    }
+
+    const message: WireMessage = { role: 'assistant', content }
+    if (reasoning !== '') message.reasoning_content = reasoning
+    if (calls.length > 0) {
+      message.tool_calls = calls.map((call) => ({
+        id: call.id,
+        type: 'function' as const,
+        function: { name: call.name, arguments: call.args },
+      }))
+    }
+
+    yield {
+      type: 'done',
+      message,
+      usage: { inputTokens: 100, outputTokens: 20 },
+      finishReason:
+        step.finishReason ?? (calls.length > 0 ? 'tool_calls' : 'stop'),
     }
   }
 }

@@ -132,6 +132,23 @@ readonly requests: LlmRequest[] = []
 - 发送侧：假模型断言"我们确实发了"
 - 服务端：真 API 断言"对方确实收了"
 
+### 2026-11-30 · 阶段 2：加流式相关的 5 条
+
+不变量 10（delta 拼接 == done 文本）现在可以测了，因为假模型也实现了 `stream()`。
+
+**假模型必须实现流式**，否则测试只覆盖了非流式回退路径，
+而流式才是这一阶段要验的东西。
+
+新增：
+- `text.delta` 拼接 == `text.done.text`
+- `thinking.delta` 拼接 == `thinking.done.text`
+- 帧不占 `seq`，事件的 `seq` 依然稠密
+- 空思考内容不产生 `thinking.done`（真实 API 首帧常带空串）
+- `args.delta` 碎片拼接后才等于完整参数（替换掉阶段 1 那条"没有 delta"的断言）
+- 只有 `complete()` 的客户端仍能跑（优雅降级）
+
+总数 66 → 71。
+
 ---
 
 ## 运行方式的坑
@@ -176,7 +193,6 @@ node --experimental-strip-types --test --experimental-test-isolation=none \
 
 | 缺什么 | 阶段 |
 |---|---|
-| 不变量 10（delta 拼接）| 2 |
 | 不变量 11-14（日志、重连、边界、投影缓存）| 4 |
 | 不变量 15（取消后无新事件）| 6 |
 | 工具结果溢出的测试 | 3 |

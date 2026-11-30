@@ -10,6 +10,7 @@
 | 文件 | 用途 | 什么时候用 |
 |---|---|---|
 | `diagnose.ts` | API 诊断矩阵：8 条最小请求逐个改变量 | 遇到笼统的 4xx、怀疑请求格式有问题时 |
+| `probe-stream.ts` | SSE 流式探针：把真实帧打出来 | 实现/调试流式之前，或怀疑碎片拼装有问题时 |
 
 ---
 
@@ -96,6 +97,20 @@ node --experimental-strip-types scripts/diagnose.ts --endpoint https://api.deeps
 
 **不要跳过第 2 步。** 这次 400 的教训就是：
 报错说的规则（reasoning_content 没传）和真实原因（多了一条空消息）**根本不是一回事**。
+
+### 2026-11-30 · 阶段 2：加 `probe-stream.ts`
+
+写流式解析之前先写了它，把真实的 SSE 帧打出来看了一遍。
+
+**为什么要探而不是照文档写**：流式工具调用的 delta 结构有几个关键细节
+文档里看不出来 —— `id` 和 `name` 只在首帧出现一次、参数是字符级碎片、
+首帧的 `content` 是 `null` 而 `reasoning_content` 是空串。
+照着"想当然"写，会在这些地方各踩一次。
+
+它探到的五个事实已经写进 [`docs/03-stage2-streaming.md`](../docs/03-stage2-streaming.md) §2。
+
+这印证了 `diagnose.ts` 那条记录里的话：**排查工具真正的价值是"排除方向"**。
+探针先约定了"帧长什么样"，后面写解析就只是核对，不是猜。
 
 ---
 

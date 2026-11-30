@@ -10,7 +10,7 @@
 
 ## 当前状态
 
-**阶段 1 完成：一个能跑的最小 agent。** 约 4700 行 TypeScript，零运行时依赖
+**阶段 2 完成：流式输出的最小 agent。** 约 5300 行 TypeScript，零运行时依赖
 （TypeScript 只用于类型检查）。
 
 ```powershell
@@ -19,23 +19,27 @@ Copy-Item .env.example .env      # 然后填 DEEPSEEK_API_KEY
 npm install                      # 只装 TypeScript
 
 npm run cli -- "读一下 src/loop.ts 前 60 行，说明它在干什么"
-npm run check                    # 类型检查 + 59 条测试
+npm run check                    # 类型检查 + 71 条测试
 ```
 
 已经能做的：
 
 - **agent 循环**：多轮对话、工具调用、结果回填、步数上限、取消、错误兜底
+- **流式输出**：思考与正文边收边显示；工具参数按碎片接收、拼装后才解析
 - **一个工具** `readFile`：路径围栏、参数校验、行号翻页、字节截断、二进制拒绝
 - **完整事件流**：可重放（投影确定性有测试保证），为断线续传打底
 
-文档：
+下一个里程碑是阶段 3：工具集扩展 + 工具结果截断/溢出。
+
+## 文档
 
 | 文档 | 内容 |
 |---|---|
 | [`docs/00-industry-research.md`](docs/00-industry-research.md) | 2026 年 agent 实现方式调研，以及它如何修正了原计划 |
 | [`docs/01-protocol.md`](docs/01-protocol.md) | **协议契约**：三层数据模型、事件全表、15 条不变量 |
 | [`docs/01-protocol-review.md`](docs/01-protocol-review.md) | 另一个会话对协议 v1 的评审（6 条 P0 + 9 条 P1） |
-| [`docs/02-stage1-dev-guide.md`](docs/02-stage1-dev-guide.md) | **开发文档**：面向基础较弱的读者，讲清每个文件在干什么、以及四个真实踩坑 |
+| [`docs/02-stage1-dev-guide.md`](docs/02-stage1-dev-guide.md) | **阶段 1 开发文档**：五个核心概念、逐文件精读、四个真实踩坑 |
+| [`docs/03-stage2-streaming.md`](docs/03-stage2-streaming.md) | **阶段 2 开发文档**：SSE 切帧、碎片化工具参数、优雅降级 |
 
 每个代码目录下还有一份 `README.md`，记录**这个目录的设计决策和演化历程**
 （为什么长成这样、改过什么、踩过什么坑、还没做什么）：
@@ -47,10 +51,7 @@ npm run check                    # 类型检查 + 59 条测试
 | [`src/store/`](src/store/README.md) | 为什么先定接口、不可变日志、阶段 4 怎么换实现 |
 | [`src/tools/`](src/tools/README.md) | 手工校验、路径围栏、strict schema 取舍 |
 | [`test/`](test/README.md) | 假模型 vs 真 API、不变量对照、运行方式的坑 |
-| [`scripts/`](scripts/README.md) | 诊断脚本的由来与排查流程 |
-
-下一步是阶段 2：流式输出。只改三处（`llm.ts` 解析 SSE、`loop.ts` 发 delta、
-`cli.ts` 同行刷新），因为协议里 `StreamFrame` 这一层已经预留好了。
+| [`scripts/`](scripts/README.md) | 诊断脚本、SSE 探针、排查流程 |
 
 ## 参考源码
 

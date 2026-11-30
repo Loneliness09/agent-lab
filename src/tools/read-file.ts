@@ -44,11 +44,30 @@ export const MAX_FILE_BYTES = 4 * 1024 * 1024
 /**
  * 参数 schema。
  *
- * 注意 description 的写法 —— 它是**给模型看的**，不是给人看的注释。
- * 模型完全靠它来判断「这个参数该填什么」。所以：
- *   · 写清楚单位（行号从 0 还是 1 开始？）
- *   · 写清楚默认值建议（"想读整个文件就传 0 和 400"）
- *   · 不要写"见文档"这种模型看不到的东西
+ * ── 描述怎么写，是按官方 `tool-design.md` 的原则改过的 ────────────────────
+ *
+ * DSH 的 `references/tool-design.md` 给了几条硬规则，逐条对照：
+ *
+ * ✔ **Say each fact once（每个事实只说一次）**
+ *   "上限 400" 属于 `limit` 的参数规则 → 只写在 `limit` 上，工具描述里不再重复。
+ *
+ * ✔ **Delete obvious constraints（删掉模型能从调用结果学到的规则）**
+ *   原来工具描述里写"文件更大时请用 offset 分多次读"。
+ *   但调用结果的 footer 本来就会说"还剩 N 行，可用 offset=… 继续读"——
+ *   模型读一次就知道了，写在描述里是浪费首轮 token。
+ *
+ * ✔ **Put parameter rules on the parameter（参数规则写在参数上）**
+ *   默认值、范围、什么时候该设 → 都放在对应参数的 description 里。
+ *
+ * ✔ **Describe behavior, not implementation（描述行为，不描述实现）**
+ *   说"返回带行号的文本"，不说内部怎么切行、怎么判二进制。
+ *
+ * ✔ **Keep critical constraints visible（关键约束要显眼）**
+ *   路径围栏属于"权限边界"，模型必须在调用**之前**知道，
+ *   不能靠失败去学 —— 所以这条保留，但写成行为而不是实现（"只能读工作区内的文件"）。
+ *
+ * ⚠️ `path` 里"不支持通配符"也是有意的：模型不知道时可能传 `src/*.ts`，
+ *   白跑一次。这类"模型的合理猜测"值得提前拦掉。
  */
 const parameters: JsonSchema = {
   type: 'object',
@@ -56,18 +75,16 @@ const parameters: JsonSchema = {
     path: {
       type: 'string',
       description:
-        '要读取的文件路径。相对路径会相对于工作区根目录解析；绝对路径必须在工作区内。' +
-        '不支持通配符，一次只能读一个文件。',
+        '要读取的文件路径，一次一个文件，不支持通配符。' +
+        '只能读工作区内的文件；相对路径相对于工作区根目录。',
     },
     offset: {
       type: 'integer',
-      description:
-        '从第几行开始读（0 表示第一行）。想读整个文件就传 0。',
+      description: '从第几行开始读，0 表示第一行。',
     },
     limit: {
       type: 'integer',
-      description:
-        `最多读多少行，上限 ${MAX_LINES}。想读整个文件就传 ${MAX_LINES}。`,
+      description: `最多读多少行，上限 ${MAX_LINES}。`,
     },
   },
   required: ['path', 'offset', 'limit'],
@@ -230,10 +247,9 @@ function looksBinary(buffer: Buffer): boolean {
 /** `readFile` 工具本体。 */
 export const readFileTool: ToolDefinition = {
   name: 'readFile',
-  description:
-    '读取工作区内的一个文本文件，按行返回。' +
-    '一次最多返回 400 行；文件更大时请用 offset 分多次读。' +
-    '返回内容带行号，方便你引用"某文件的第 N 行"。',
+  // 按 tool-design.md 精简过：只说"做什么、返回什么"，
+  // 不重复参数的规则（写在参数上），不重复模型能从结果里学到的约束。
+  description: '读取一个文本文件，返回带行号的内容，便于引用具体行。',
   parameters,
   // 读文件没有副作用，可以和别的只读工具并行
   parallelSafe: true,

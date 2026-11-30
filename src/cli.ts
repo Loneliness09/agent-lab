@@ -136,7 +136,43 @@ ${bold('前置')}
 // ───────────────────────────────────────────────────────────────────────────
 
 /**
- * 把一条事件打到终端上。
+ * 渲染状态。
+ *
+ * 为什么渲染器需要状态：流式改动是**增量**的，一个字的 delta 一个 event。
+ * 如果每个 delta 都自己换行，终端上会变成竖排的一个字一行。
+ * 所以必须记住"我现在是不是停在一行中间"，才能决定下一个事件要不要先换行。
+ *
+ * 这也是将来写 React 时的对应物：那里的 state 是"正在流式的消息 id"，
+ * 逻辑完全一样。
+ */
+interface RenderState {
+  /** 已经用 delta 渲染过的消息 id —— 它们的 *.done 只需要收个尾，不再重复打印 */
+  streamed: Set<string>
+  /** 已经开始输出过"思考："前缀的消息 id */
+  thinkingStarted: Set<string>
+  /**
+   * 当前停在哪一行中间：'thinking' 思考行 / 'text' 正文行 / null 不在行中。
+   *
+   * 为什么需要区分种类：连续的正文增量**不能**换行（否则一个字一行），
+   * 但"思考 → 正文"的交界**必须**换行。只看 `inline` 布尔值区分不了这两种情况。
+   */
+  inlineKind: 'thinking' | 'text' | null
+}
+
+function createRenderState(): RenderState {
+  return { streamed: new Set(), thinkingStarted: new Set(), inlineKind: null }
+}
+
+/** 如果正停在行中间，先收个尾。用于任何"整行"输出之前。 */
+function endInline(state: RenderState): void {
+  if (state.inlineKind !== null) {
+    stdout.write('\n')
+    state.inlineKind = null
+  }
+}
+
+/**
+ * 把一条输出打到终端上。
  *
  * ⚠️ 这个函数就是「渲染器」的全部。将来写 React 时，逻辑完全对应：
  *   这里 console.log，那里 setState。所以现在把 switch 写清楚很有价值。
@@ -144,11 +180,44 @@ ${bold('前置')}
  * 注意 `switch` 里没有 `default` 分支的兜底报错 —— 协议约定新增事件时
  * 客户端必须忽略不认识的类型。所以最后的 `default: return` 是**故意的**。
  */
-function render(output: AgentOutput, verbose: boolean): void {
-  // 帧（delta / ping / resume）在阶段 1 不会出现，理论上可以忽略。
-  // 但写出来让代码结构完整，阶段 2 加流式时这里直接能用。
+function render(output: AgentOutput, verbose: boolean, state: RenderState): void {
+  // ── StreamFrame：流式增量 ────────────────────────────────────────────
+  //
+  // 这些**没有 seq**，不落盘、不参与重放。它们的唯一用途是"让用户早点看到"。
+  // 内容最终会由后面的 *.done 完整收口一次 —— 所以即使全部丢掉，
+  // 最终状态也是对的（这正是协议允许 delta 不入日志的前提）。
   if (isStreamFrame(output)) {
-    return
+    switch (output.type) {
+      case 'thinking.delta': {
+        if (!state.thinkingStarted.has(output.messageId)) {
+          state.thinkingStarted.add(output.messageId)
+          endInline(state)
+          stdout.write(dim('思考：'))
+        }
+        stdout.write(dim(output.delta))
+        state.streamed.add(output.messageId)
+        state.inlineKind = 'thinking'
+        return
+      }
+      case 'text.delta': {
+        // 从"思考行"切到"正文行"要换行；连续的正文增量不换行
+        if (state.inlineKind === 'thinking') endInline(state)
+        stdout.write(output.delta)
+        state.streamed.add(output.messageId)
+        state.inlineKind = 'text'
+        return
+      }
+      case 'args.delta':
+        // 参数碎片只在 --verbose 下显示，平时不刷屏
+        if (verbose) {
+          endInline(state)
+          stdout.write(dim(output.delta))
+        }
+        return
+      case 'turn.resume':
+      case 'ping':
+        return
+    }
   }
 
   const event = output
@@ -159,19 +228,34 @@ function render(output: AgentOutput, verbose: boolean): void {
       return // 用户输入由调用方自己回显
 
     case 'step.start':
-      if (verbose) console.log(`${prefix}${dim(`── step ${event.index} ──`)}`)
+      if (verbose) {
+        endInline(state)
+        console.log(`${prefix}${dim(`── step ${event.index} ──`)}`)
+      }
       return
 
-    case 'thinking.done':
+    case 'thinking.done': {
+      // 流式路径：delta 已经把内容打出来了，这里只收尾
+      if (state.streamed.has(event.messageId)) {
+        endInline(state)
+        return
+      }
+      // 非流式回退：一次打印完整内容
       console.log(`${prefix}${dim('思考：')}${dim(event.text.replace(/\n/g, '\n      '))}`)
       return
+    }
 
-    case 'text.done':
-      // 正文不加前缀，让输出看起来像正常回答
+    case 'text.done': {
+      if (state.streamed.has(event.messageId)) {
+        endInline(state)
+        return
+      }
       console.log(`${prefix}${event.text}`)
       return
+    }
 
     case 'tool.call.start':
+      endInline(state)
       console.log(`${prefix}${cyan('→ 调用')} ${bold(event.name)}`)
       return
 
@@ -333,9 +417,10 @@ async function runOnce(
   prompt: string,
   options: CliOptions,
 ): Promise<void> {
+  const state = createRenderState()
   try {
     for await (const output of session.send(prompt)) {
-      render(output, options.verbose)
+      render(output, options.verbose, state)
     }
   } catch (error) {
     console.error(`${red('运行失败')}: ${(error as Error).message}`)
@@ -346,6 +431,7 @@ async function runOnce(
 /** 交互模式：同一个会话连续对话，历史会累积。 */
 async function runRepl(session: AgentSession, options: CliOptions): Promise<void> {
   const rl = createInterface({ input: stdin, output: stdout })
+  const state = createRenderState()
 
   console.log(dim('输入问题后回车。Ctrl+C 取消当前回答，输入 exit 退出。'))
   console.log('')
@@ -382,7 +468,7 @@ async function runRepl(session: AgentSession, options: CliOptions): Promise<void
         // 用户取消之后，把剩下的事件也消耗掉但不渲染 ——
         // 不消耗的话生成器会停在原地，running 状态就永远不清
         if (interrupted) continue
-        render(output, options.verbose)
+        render(output, options.verbose, state)
       }
     } catch (error) {
       console.error(`${red('运行失败')}: ${(error as Error).message}`)

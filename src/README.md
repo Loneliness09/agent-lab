@@ -100,6 +100,19 @@ v2:  Message / SessionEvent / StreamFrame
 配好 key 后第一次跑 CLI 就 400。查出来是我自己多发了一条空的 assistant 消息。
 详见 [`protocol/README.md`](protocol/README.md) 的"演化记录"。
 
+### 2026-11-30 · 阶段 2：流式输出
+
+只改三个文件（`llm.ts` 的 `stream()`、`loop.ts` 的分支、`cli.ts` 的渲染），
+**数据结构一行没动** —— 因为协议里 `StreamFrame` 那一层在阶段 0 就定好了。
+
+判断这一阶段做对了的标准就是这句：加流式不需要动数据结构。
+
+顺带按 DSH 官方的 `references/tool-design.md` 精简了 `readFile` 的描述
+（827 → 624 字节，−25%）。那份文档说的 "Measure the change" 提醒了一个
+我们完全没做的工程习惯：改工具描述前后要对比首轮 prompt token。
+
+详见 [`docs/03-stage2-streaming.md`](../docs/03-stage2-streaming.md)。
+
 ---
 
 ## 踩过的坑（本层相关的）
@@ -120,7 +133,6 @@ v2:  Message / SessionEvent / StreamFrame
 
 | 缺什么 | 哪个阶段 |
 |---|---|
-| 流式输出 | 2 |
 | HTTP / SSE 传输层 | 2-3 |
 | 事件落盘 | 4 |
 | 上下文压缩 | 5 |

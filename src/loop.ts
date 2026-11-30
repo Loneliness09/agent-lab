@@ -38,7 +38,7 @@
  */
 
 import type { AppConfig } from './config.ts'
-import type { LlmClient } from './llm.ts'
+import type { LlmClient, LlmResponse } from './llm.ts'
 import type {
   AgentOutput,
   SessionEvent,
@@ -49,7 +49,7 @@ import type {
 } from './protocol/events.ts'
 
 import { LlmError } from './llm.ts'
-import { PROTOCOL_VERSION, SeqAllocator, stampEvent } from './protocol/events.ts'
+import { PROTOCOL_VERSION, SeqAllocator, makeFrame, stampEvent } from './protocol/events.ts'
 import { IdGenerator, parseArguments, toWireMessageList } from './protocol/messages.ts'
 import type { Message } from './protocol/messages.ts'
 import { Projector } from './protocol/projection.ts'
@@ -207,15 +207,67 @@ export class AgentSession {
       ]
 
       // ── 请求模型 ───────────────────────────────────────────────────────
-      let response
+      //
+      // 有流式能力就用流式，没有就退回非流式。
+      //
+      // 为什么要留退路：`LlmClient.stream` 是可选的。这样
+      //   · 阶段 1 那种简单客户端不用改
+      //   · 测试可以只测非流式路径
+      //   · 流式成了一个能逐层加上的能力，而不是必须一步到位
+      const request = {
+        model: config.model,
+        messages: wireMessages,
+        tools: this.tools.map((tool) => toWireTool(tool, this.config.strictTools)),
+        thinking: config.thinking,
+        ...(this.abortController?.signal ? { signal: this.abortController.signal } : {}),
+      }
+
+      let response: LlmResponse | undefined
       try {
-        response = await this.llm.complete({
-          model: config.model,
-          messages: wireMessages,
-          tools: this.tools.map((tool) => toWireTool(tool, this.config.strictTools)),
-          thinking: config.thinking,
-          signal: this.abortController?.signal,
-        })
+        if (this.llm.stream !== undefined) {
+          // ── 流式路径 ─────────────────────────────────────────────────
+          //
+          // 增量作为 **StreamFrame** 发出去 —— 注意它们**没有 seq**：
+          // 不落盘、不参与重放、不进投影。内容最终由后面的
+          // `thinking.done` / `text.done` 完整收口一次。
+          //
+          // 这正是协议里"三层数据"的价值：加流式不需要动任何数据结构，
+          // 只是多了一种可以被忽略的东西。
+          for await (const item of this.llm.stream(request)) {
+            switch (item.type) {
+              case 'reasoning':
+                yield makeFrame({ type: 'thinking.delta', messageId, delta: item.delta })
+                break
+              case 'text':
+                yield makeFrame({ type: 'text.delta', messageId, delta: item.delta })
+                break
+              case 'tool_args':
+                // ⚠️ 只发原始字符串碎片。下发半解析的对象会让客户端
+                //    不得不在自己那边拼 JSON —— 那是协议明确禁止的。
+                yield makeFrame({ type: 'args.delta', callId: item.callId, delta: item.delta })
+                break
+              case 'done':
+                response = {
+                  message: item.message,
+                  usage: item.usage,
+                  finishReason: item.finishReason,
+                }
+                break
+            }
+          }
+
+          if (response === undefined) {
+            // 流正常结束却没有 done 帧：这是客户端的 bug，不是网络问题
+            throw new LlmError({
+              code: 'model.format',
+              message: '流式响应结束了但没有 done 帧',
+              retryable: true,
+            })
+          }
+        } else {
+          // ── 非流式回退 ───────────────────────────────────────────────
+          response = await this.llm.complete(request)
+        }
       } catch (error) {
         // 取消：不是错误，走 aborted 路径
         if (this.isAborted(error)) {
@@ -240,6 +292,22 @@ export class AgentSession {
         yield this.record({ type: 'step.end', index, reason: 'error' }, { turnId, stepId })
         yield this.record(
           { type: 'turn.end', kind: 'error', usage: totalUsage, error: protocolError },
+          { turnId },
+        )
+        return
+      }
+
+      // 到这里 response 一定有值：两条失败路径都已经 return，流式分支也保证了 done。
+      // 但 TypeScript 看不出来（赋值发生在嵌套循环里），显式挡一下更诚实。
+      if (response === undefined) {
+        yield this.record({ type: 'step.end', index, reason: 'error' }, { turnId, stepId })
+        yield this.record(
+          {
+            type: 'turn.end',
+            kind: 'error',
+            usage: totalUsage,
+            error: { code: 'model.format', message: '模型响应缺失', retryable: false },
+          },
           { turnId },
         )
         return
